@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { stampStickerExif } from "./sticker-exif.js";
 
 // WhatsApp rejects stickers that are too large; aim for <100KB
 const MAX_STICKER_BYTES = 100 * 1024;
@@ -13,7 +14,7 @@ export const imageToSticker = async (input) => {
     let last;
     for (const quality of QUALITY_LADDER) {
         last = await base.clone().webp({ quality }).toBuffer();
-        if (last.length <= MAX_STICKER_BYTES) return last;
+        if (last.length <= MAX_STICKER_BYTES) return stampStickerExif(last);
     }
-    return last;
+    return stampStickerExif(last);
 };

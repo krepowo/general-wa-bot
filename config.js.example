@@ -6,4 +6,7 @@ export default {
     loginMethod: "qrcode", // "qrcode" or "pairing"
     botPhoneNumber: "6281234567890", // Only needed if loginMethod is "pairing"
     groupMentionOnly: false, // Set to true to require bot mention in group chats
+    stickerPackName: "Downloader Bot", // Sticker pack name shown in WhatsApp
+    stickerAuthor: "downloader-bot-wa", // Sticker author shown in WhatsApp
+    stickerPackId: "com.github.downloaderbot.stickers", // Unique sticker pack id
 };

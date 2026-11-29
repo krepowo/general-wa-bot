@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateWAMessageFromContent, prepareWAMessageMedia } from "@whiskeysockets/baileys";
-import { buildStickerExif, injectWebpExif } from "./webp-exif.js";
+import { stampStickerExif } from "./sticker-exif.js";
 import log from "./logger.js";
 
 const run = promisify(execFile);
@@ -23,12 +23,6 @@ const WEBP_LADDER = [
     [256, 30, 8],
     [256, 20, 8],
 ];
-
-const STICKER_EXIF = buildStickerExif({
-    pack: "Downloader Bot",
-    author: "downloader-bot-wa",
-    packId: "com.github.downloaderbot.sound",
-});
 
 const withTempDir = async (fn) => {
     const dir = await mkdtemp(path.join(tmpdir(), "audio-sticker-"));
@@ -73,7 +67,7 @@ export const videoToAnimatedSticker = async (videoBuffer) =>
                 { maxBuffer: 16 * 1024 * 1024, timeout: 120000 },
             );
             const raw = await readFile(output);
-            const stamped = injectWebpExif(raw, STICKER_EXIF, { width: size, height: size });
+            const stamped = stampStickerExif(raw, size);
             log.debug(`Animated sticker ${stamped.length} bytes (${size}x${size} q=${quality} fps=${fps})`);
             if (stamped.length <= MAX_STICKER_BYTES) return stamped;
         }
@@ -113,8 +107,6 @@ export const videoHasAudio = async (videoBuffer) =>
             return false;
         }
     });
-
-export const stampStickerExif = (buffer) => injectWebpExif(buffer, STICKER_EXIF, { width: 512, height: 512 });
 
 export const sendAudioSticker = async (socket, jid, stickerBuffer, audioBuffer, { isAnimated = true } = {}) => {
     const uploadOpts = { upload: socket.waUploadToServer, logger: log, mediaUploadTimeoutMs: 60000 };

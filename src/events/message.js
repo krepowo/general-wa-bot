@@ -1,7 +1,7 @@
 import config from "../../config.js";
 import { downloadMediaMessage, generateMessageIDV2, normalizeMessageContent, proto } from "@whiskeysockets/baileys";
 import { imageToSticker } from "../utils/sticker.js";
-import { sendAudioSticker, stampStickerExif, toOggOpus, videoHasAudio, videoToAnimatedSticker } from "../utils/audio-sticker.js";
+import { sendAudioSticker, toOggOpus, videoHasAudio, videoToAnimatedSticker } from "../utils/audio-sticker.js";
 import { pendingKey, setPending, takePending } from "../utils/pending.js";
 import { uploadChatWallpaper } from "../utils/chat-wallpaper.js";
 import { download } from "../utils/downloader.js";
@@ -97,6 +97,7 @@ export const messageUpsert = {
             // messageContextInfo / senderKeyDistributionMessage, not the actual message type
             const mContent = normalizeMessageContent(m.message);
             const hasImage = !!mContent.imageMessage;
+            const hasVideo = !!mContent.videoMessage;
             const messageText =
                 mContent.conversation || mContent.imageMessage?.caption || mContent.extendedTextMessage?.text || mContent.videoMessage?.caption || "";
 
@@ -123,9 +124,9 @@ export const messageUpsert = {
                             ".theme <ColorScheme> - shared chat theme (e.g. .theme Royal-Blue)\n" +
                             ".theme (reply to an image) - custom wallpaper for everyone\n" +
                             ".theme reset - restore default theme\n" +
-                            ".s (image caption, group) - convert image to sticker\n" +
+                            ".s (image/video caption, group) - convert image or video to sticker\n" +
                             ".as (photo/video caption) - sound sticker: bot asks for the MP3 next\n" +
-                            "Image without caption (private chat) - auto sticker\n" +
+                            "Image/video without caption (private chat) - auto sticker\n" +
                             "Send an IG/FB/Twitter/TikTok link - download media",
                         { quoted: m },
                     );
@@ -233,7 +234,7 @@ export const messageUpsert = {
                     try {
                         const audioBuffer = await downloadMediaMessage(m, "buffer", {}, { logger: log, reuploadRequest: socket.updateMediaMessage });
                         if (!audioBuffer) throw new Error("Failed to download audio");
-                        const sticker = pending.isVideo ? await videoToAnimatedSticker(pending.visual) : stampStickerExif(await imageToSticker(pending.visual));
+                        const sticker = pending.isVideo ? await videoToAnimatedSticker(pending.visual) : await imageToSticker(pending.visual);
                         const audio = await toOggOpus(audioBuffer);
                         const msgId = await sendAudioSticker(socket, remoteJid, sticker, audio, { isAnimated: pending.isVideo });
                         const ackError = await waitForAck(socket, msgId, 4000);
@@ -307,7 +308,7 @@ export const messageUpsert = {
                             ),
                         ]);
                         if (!image || !audioBuffer) throw new Error("Failed to download image or audio");
-                        const sticker = stampStickerExif(await imageToSticker(image));
+                        const sticker = await imageToSticker(image);
                         const audio = await toOggOpus(audioBuffer);
                         const msgId = await sendAudioSticker(socket, remoteJid, sticker, audio, { isAnimated: false });
                         const ackError = await waitForAck(socket, msgId, 4000);
@@ -346,31 +347,30 @@ export const messageUpsert = {
                 return;
             }
 
-            // ".s" without image — hint
-            if (!hasImage && messageText.trim() === ".s") {
+            // ".s" without media — hint
+            if (!hasImage && !hasVideo && messageText.trim() === ".s") {
                 try {
-                    await socket.sendMessage(remoteJid, { text: "Kirim gambar dengan caption .s" }, { quoted: m });
+                    await socket.sendMessage(remoteJid, { text: "Kirim gambar atau video dengan caption .s" }, { quoted: m });
                 } catch (err) {
                     log.warn(`Failed to send .s hint: ${err?.message || err}`);
                 }
                 return;
             }
 
-            // Sticker flow: image -> sticker
-            // Group: requires ".s" caption; private chat: any image converts automatically
-            // (works with or without a caption in private chat)
+            // Sticker flow: image -> static sticker, video -> animated sticker
+            // Group: requires ".s" caption; private chat: media converts automatically
             const hasUrl = messageText.includes("https://") || messageText.includes("http://");
-            const wantsSticker = hasImage && !hasUrl && (isGroup ? messageText.trim().startsWith(".s") : true);
+            const wantsSticker = (hasImage || hasVideo) && !hasUrl && (isGroup ? messageText.trim().startsWith(".s") : true);
 
             if (wantsSticker) {
                 try {
                     const buffer = await downloadMediaMessage(m, "buffer", {}, { logger: log, reuploadRequest: socket.updateMediaMessage });
                     if (!buffer) throw new Error("Failed to download media");
 
-                    const sticker = await imageToSticker(buffer);
+                    const sticker = hasVideo ? await videoToAnimatedSticker(buffer) : await imageToSticker(buffer);
 
                     await socket.sendMessage(remoteJid, { sticker }, { quoted: m });
-                    log.info(`Sent sticker to ${remoteJid}`);
+                    log.info(`Sent ${hasVideo ? "animated" : "static"} sticker to ${remoteJid}`);
                 } catch (err) {
                     log.error(`Sticker conversion failed: ${err?.message || err}`);
                     try {
