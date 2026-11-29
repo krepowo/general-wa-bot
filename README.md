@@ -33,8 +33,8 @@ stickerPackId: "com.github.downloaderbot.stickers",
 
 ```sh
 # Clone the repository
-git clone https://github.com/krepowo/whatsapp-downloader-bot.git
-cd whatsapp-downloader-bot
+git clone https://github.com/krepowo/general-wa-bot.git
+cd general-wa-bot
 
 # Install dependencies
 npm install
