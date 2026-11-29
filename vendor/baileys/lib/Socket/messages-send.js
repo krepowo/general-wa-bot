@@ -454,6 +454,12 @@ export const makeMessagesSocket = (config) => {
             messageContextInfo: message.messageContextInfo
         };
         const extraAttrs = {};
+        // WA Web tags chat-theme protocol messages with mediatype="chat_theme" on the enc node.
+        // Putting it on the message stanza instead makes the server reject the send with 479.
+        const themeSetting = normalizeMessageContent(message)?.protocolMessage;
+        if (themeSetting?.type === proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING) {
+            extraAttrs['mediatype'] = 'chat_theme';
+        }
         if (participant) {
             if (!isGroup && !isStatus) {
                 additionalAttributes = { ...additionalAttributes, device_fanout: 'false' };

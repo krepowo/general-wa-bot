@@ -83,6 +83,7 @@ export const DEFAULT_CONNECTION_CONFIG = {
 };
 export const MEDIA_PATH_MAP = {
     image: '/mms/image',
+    'chat-wallpaper-image': '/mms/chat-wallpaper-image',
     video: '/mms/video',
     document: '/mms/document',
     audio: '/mms/audio',
@@ -95,6 +96,7 @@ export const MEDIA_PATH_MAP = {
 };
 export const MEDIA_HKDF_KEY_MAPPING = {
     audio: 'Audio',
+    'chat-wallpaper-image': 'Chat Wallpaper',
     document: 'Document',
     gif: 'Video',
     image: 'Image',
