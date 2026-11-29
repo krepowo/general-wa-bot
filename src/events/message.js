@@ -1,8 +1,9 @@
 import config from "../../config.js";
-import { downloadMediaMessage, generateMessageIDV2, normalizeMessageContent, prepareWAMessageMedia, proto } from "@whiskeysockets/baileys";
+import { downloadMediaMessage, generateMessageIDV2, normalizeMessageContent, proto } from "@whiskeysockets/baileys";
 import { imageToSticker } from "../utils/sticker.js";
 import { sendAudioSticker, stampStickerExif, toOggOpus, videoHasAudio, videoToAnimatedSticker } from "../utils/audio-sticker.js";
 import { pendingKey, setPending, takePending } from "../utils/pending.js";
+import { uploadChatWallpaper } from "../utils/chat-wallpaper.js";
 import { download } from "../utils/downloader.js";
 import log from "../utils/logger.js";
 
@@ -118,7 +119,8 @@ export const messageUpsert = {
                         remoteJid,
                         "Commands:\n" +
                             ".ping - health check\n" +
-                            ".theme <ColorScheme> - shared chat theme for everyone (e.g. .theme Royal-Blue)\n" +
+                            ".theme - list preset themes\n" +
+                            ".theme <ColorScheme> - shared chat theme (e.g. .theme Royal-Blue)\n" +
                             ".theme (reply to an image) - custom wallpaper for everyone\n" +
                             ".theme reset - restore default theme\n" +
                             ".s (image caption, group) - convert image to sticker\n" +
@@ -138,11 +140,33 @@ export const messageUpsert = {
             const themeMatch = messageText.trim().match(/^\.theme(?:\s+(\S+))?$/i);
             if (themeMatch) {
                 const arg = themeMatch[1];
-                const isReset = !arg || arg.toLowerCase() === "reset";
+                const normalizeScheme = (value) => (value.includes("@") ? value : `${value}@Minimal`);
                 const quotedContent = mContent.extendedTextMessage?.contextInfo?.quotedMessage
                     ? normalizeMessageContent(mContent.extendedTextMessage.contextInfo.quotedMessage)
                     : null;
                 const wallpaperContent = hasImage ? mContent : quotedContent?.imageMessage ? quotedContent : null;
+                // Bare ".theme" without an image just lists the presets
+                if (!arg && !wallpaperContent?.imageMessage) {
+                    await sendText(
+                        socket,
+                        remoteJid,
+                        "Preset themes: kirim .theme <nama>\n" +
+                            "1. Default-Blue\n" +
+                            "2. Default-Blue@Tonal\n" +
+                            "3. Emerald\n" +
+                            "4. Emerald@Tonal\n" +
+                            "5. Pink\n" +
+                            "6. Red\n" +
+                            "7. Royal-Blue\n" +
+                            "8. Tyrian-Purple\n" +
+                            "9. WhatsApp-Green\n" +
+                            "Wallpaper custom: reply ke foto lalu kirim .theme\n" +
+                            "Reset: .theme reset",
+                        { quoted: m },
+                    );
+                    return;
+                }
+                const isReset = arg?.toLowerCase() === "reset";
                 try {
                     let chatThemeSetting;
                     if (wallpaperContent?.imageMessage) {
@@ -153,26 +177,16 @@ export const messageUpsert = {
                             { logger: log, reuploadRequest: socket.updateMediaMessage },
                         );
                         if (!buffer) throw new Error("Failed to download wallpaper image");
-                        const prepared = await prepareWAMessageMedia(
-                            { image: buffer },
-                            { upload: socket.waUploadToServer, logger: log, mediaUploadTimeoutMs: 60000 },
-                        );
-                        const img = prepared.imageMessage;
+                        const customImage = await uploadChatWallpaper(socket, buffer);
                         chatThemeSetting = {
                             settingTimestampMs: Date.now(),
-                            ...(arg && !isReset ? { colorSchemeId: arg.includes("@") ? arg : `${arg}@Tonal` } : {}),
-                            customImage: {
-                                directPath: img.directPath,
-                                mediaKey: img.mediaKey,
-                                fileEncSha256: img.fileEncSha256,
-                                fileSha256: img.fileSha256,
-                                dimLevel: 0.3,
-                            },
+                            ...(arg && !isReset ? { colorSchemeId: normalizeScheme(arg) } : {}),
+                            customImage,
                         };
                     } else if (isReset) {
                         chatThemeSetting = { settingTimestampMs: Date.now(), clearTheme: true };
                     } else {
-                        chatThemeSetting = { settingTimestampMs: Date.now(), colorSchemeId: arg.includes("@") ? arg : `${arg}@Tonal` };
+                        chatThemeSetting = { settingTimestampMs: Date.now(), colorSchemeId: normalizeScheme(arg) };
                     }
                     const themeMsgId = await socket.relayMessage(
                         remoteJid,
