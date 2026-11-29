@@ -9,6 +9,8 @@ A simple WhatsApp bot for downloading media from Instagram, Facebook, Twitter, a
   - **Private chat**: send any image (with or without a caption) and it is converted automatically.
   - **Group chat**: send an image with the caption `.s` to convert it.
   - Output is a 512×512 WebP, auto-compressed to stay under WhatsApp's sticker size limit.
+- Sound stickers: send a photo or video with the caption `.as`, the bot replies asking for an MP3/voice note, and the next audio message in the chat completes the sound sticker. Videos with their own audio track convert immediately. Audio is converted to Ogg Opus and capped at 10 seconds.
+- Shared chat themes: `.theme <ColorScheme>` changes the theme for everyone in the chat (e.g. `.theme Royal-Blue`), reply to an image with `.theme` to set it as the wallpaper for everyone, `.theme reset` restores the default. Requires the grafted WAProto (see `vendor/baileys`).
 
 ## Group Chat Behavior
 

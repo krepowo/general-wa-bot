@@ -1,11 +1,55 @@
 import config from "../../config.js";
-import { downloadMediaMessage, normalizeMessageContent } from "@whiskeysockets/baileys";
+import { downloadMediaMessage, generateMessageIDV2, normalizeMessageContent, prepareWAMessageMedia, proto } from "@whiskeysockets/baileys";
 import { imageToSticker } from "../utils/sticker.js";
+import { sendAudioSticker, stampStickerExif, toOggOpus, videoHasAudio, videoToAnimatedSticker } from "../utils/audio-sticker.js";
+import { pendingKey, setPending, takePending } from "../utils/pending.js";
 import { download } from "../utils/downloader.js";
 import log from "../utils/logger.js";
 
 const isGroupMsg = (remoteJid) => {
     return remoteJid?.endsWith("@g.us");
+};
+
+// Text replies can be rejected by the server (ack error 479, smax-invalid) when device
+// sessions are stale. Retry once so the recipient does not see "waiting for this message".
+const waitForAck = (socket, msgId, timeoutMs) =>
+    new Promise((resolve) => {
+        if (!msgId) return resolve(null);
+        const cleanup = () => {
+            clearTimeout(timer);
+            socket.ev.off("messages.update", onUpdate);
+        };
+        const onUpdate = (updates) => {
+            for (const update of updates || []) {
+                if (update?.key?.id !== msgId) continue;
+                const status = update?.update?.status;
+                if (status === 0) {
+                    cleanup();
+                    return resolve(update.update.messageStubParameters?.[0] ?? "error");
+                }
+                if (typeof status === "number" && status >= 2) {
+                    cleanup();
+                    return resolve(null);
+                }
+            }
+        };
+        const timer = setTimeout(() => {
+            cleanup();
+            resolve(null);
+        }, timeoutMs);
+        socket.ev.on("messages.update", onUpdate);
+    });
+
+const sendText = async (socket, jid, text, options = {}, attempts = 2) => {
+    let sent;
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+        sent = await socket.sendMessage(jid, { text }, options);
+        const error = await waitForAck(socket, sent?.key?.id, 3500);
+        if (!error) return sent;
+        log.warn(`Text ${sent?.key?.id} rejected (${error}), retry ${attempt}/${attempts}`);
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+    }
+    return sent;
 };
 
 export const messageUpsert = {
@@ -56,12 +100,234 @@ export const messageUpsert = {
                 mContent.conversation || mContent.imageMessage?.caption || mContent.extendedTextMessage?.text || mContent.videoMessage?.caption || "";
 
             // Ping
-            if (messageText.trim() === "!ping") {
+            if (messageText.trim() === ".ping") {
                 try {
-                    await socket.sendMessage(remoteJid, { text: "pong" }, { quoted: m });
+                    await sendText(socket, remoteJid, "pong", { quoted: m });
                     log.info(`Sent pong to ${remoteJid}`);
                 } catch (err) {
                     log.warn(`Failed to send pong: ${err?.message || err}`);
+                }
+                return;
+            }
+
+            // .help — command list
+            if (messageText.trim() === ".help") {
+                try {
+                    await sendText(
+                        socket,
+                        remoteJid,
+                        "Commands:\n" +
+                            ".ping - health check\n" +
+                            ".theme <ColorScheme> - shared chat theme for everyone (e.g. .theme Royal-Blue)\n" +
+                            ".theme (reply to an image) - custom wallpaper for everyone\n" +
+                            ".theme reset - restore default theme\n" +
+                            ".s (image caption, group) - convert image to sticker\n" +
+                            ".as (photo/video caption) - sound sticker: bot asks for the MP3 next\n" +
+                            "Image without caption (private chat) - auto sticker\n" +
+                            "Send an IG/FB/Twitter/TikTok link - download media",
+                        { quoted: m },
+                    );
+                    log.info(`Sent help to ${remoteJid}`);
+                } catch (err) {
+                    log.warn(`Failed to send help: ${err?.message || err}`);
+                }
+                return;
+            }
+
+            // .theme [ColorScheme] | .theme reset | reply to an image with .theme — shared chat theme
+            const themeMatch = messageText.trim().match(/^\.theme(?:\s+(\S+))?$/i);
+            if (themeMatch) {
+                const arg = themeMatch[1];
+                const isReset = !arg || arg.toLowerCase() === "reset";
+                const quotedContent = mContent.extendedTextMessage?.contextInfo?.quotedMessage
+                    ? normalizeMessageContent(mContent.extendedTextMessage.contextInfo.quotedMessage)
+                    : null;
+                const wallpaperContent = hasImage ? mContent : quotedContent?.imageMessage ? quotedContent : null;
+                try {
+                    let chatThemeSetting;
+                    if (wallpaperContent?.imageMessage) {
+                        const buffer = await downloadMediaMessage(
+                            { key: m.key, message: wallpaperContent },
+                            "buffer",
+                            {},
+                            { logger: log, reuploadRequest: socket.updateMediaMessage },
+                        );
+                        if (!buffer) throw new Error("Failed to download wallpaper image");
+                        const prepared = await prepareWAMessageMedia(
+                            { image: buffer },
+                            { upload: socket.waUploadToServer, logger: log, mediaUploadTimeoutMs: 60000 },
+                        );
+                        const img = prepared.imageMessage;
+                        chatThemeSetting = {
+                            settingTimestampMs: Date.now(),
+                            ...(arg && !isReset ? { colorSchemeId: arg.includes("@") ? arg : `${arg}@Tonal` } : {}),
+                            customImage: {
+                                directPath: img.directPath,
+                                mediaKey: img.mediaKey,
+                                fileEncSha256: img.fileEncSha256,
+                                fileSha256: img.fileSha256,
+                                dimLevel: 0.3,
+                            },
+                        };
+                    } else if (isReset) {
+                        chatThemeSetting = { settingTimestampMs: Date.now(), clearTheme: true };
+                    } else {
+                        chatThemeSetting = { settingTimestampMs: Date.now(), colorSchemeId: arg.includes("@") ? arg : `${arg}@Tonal` };
+                    }
+                    const themeMsgId = await socket.relayMessage(
+                        remoteJid,
+                        {
+                            protocolMessage: {
+                                type: proto.Message.ProtocolMessage.Type.CHAT_THEME_SETTING,
+                                chatThemeSetting,
+                            },
+                        },
+                        { messageId: generateMessageIDV2(socket.user?.id), additionalAttributes: { type: "media" } },
+                    );
+                    const ackError = await waitForAck(socket, themeMsgId, 3500);
+                    const label = wallpaperContent?.imageMessage ? "wallpaper custom" : isReset ? "reset" : arg;
+                    if (ackError) {
+                        log.warn(`Chat theme ${themeMsgId} rejected (${ackError})`);
+                        await sendText(socket, remoteJid, "❌ Gagal mengganti tema (ditolak server)", { quoted: m });
+                    } else {
+                        log.info(`Sent chat theme (${label}) to ${remoteJid}`);
+                        const confirmation = wallpaperContent?.imageMessage
+                            ? "✅ Wallpaper custom dipasang untuk semua orang"
+                            : isReset
+                              ? "✅ Tema dikembalikan ke default"
+                              : `✅ Tema diganti: ${arg}`;
+                        await sendText(socket, remoteJid, confirmation, { quoted: m });
+                    }
+                } catch (err) {
+                    log.error(`Chat theme failed: ${err?.message || err}`);
+                    try {
+                        await sendText(socket, remoteJid, "❌ Gagal mengganti tema", { quoted: m });
+                    } catch (sendErr) {
+                        log.warn(`Failed to send theme error notice: ${sendErr?.message || sendErr}`);
+                    }
+                }
+                return;
+            }
+
+            // Pending sound sticker: the next audio (voice note, audio file or audio document) completes it
+            const isDocumentAudio =
+                mContent.documentMessage?.mimetype?.startsWith("audio/") || /\.(mp3|ogg|opus|m4a|wav)$/i.test(mContent.documentMessage?.fileName || "");
+            const isAudioInput = !!mContent.audioMessage || !!isDocumentAudio;
+            if (isAudioInput) {
+                const pending = takePending(pendingKey(remoteJid, sender));
+                if (pending) {
+                    try {
+                        const audioBuffer = await downloadMediaMessage(m, "buffer", {}, { logger: log, reuploadRequest: socket.updateMediaMessage });
+                        if (!audioBuffer) throw new Error("Failed to download audio");
+                        const sticker = pending.isVideo ? await videoToAnimatedSticker(pending.visual) : stampStickerExif(await imageToSticker(pending.visual));
+                        const audio = await toOggOpus(audioBuffer);
+                        const msgId = await sendAudioSticker(socket, remoteJid, sticker, audio, { isAnimated: pending.isVideo });
+                        const ackError = await waitForAck(socket, msgId, 4000);
+                        if (ackError) {
+                            log.warn(`Audio sticker ${msgId} rejected (${ackError})`);
+                            await sendText(socket, remoteJid, "❌ Gagal mengirim audio sticker (ditolak server)", { quoted: m });
+                        } else {
+                            log.info(`Sent audio sticker (${pending.isVideo ? "video" : "image"} + audio) to ${remoteJid}`);
+                        }
+                    } catch (err) {
+                        log.error(`Audio sticker failed: ${err?.message || err}`);
+                        try {
+                            await sendText(socket, remoteJid, "❌ Gagal membuat audio sticker", { quoted: m });
+                        } catch (sendErr) {
+                            log.warn(`Failed to send audio sticker error notice: ${sendErr?.message || sendErr}`);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // .as — sound sticker (sticker + audio track)
+            if (messageText.trim().toLowerCase() === ".as") {
+                const quotedContent = mContent.extendedTextMessage?.contextInfo?.quotedMessage
+                    ? normalizeMessageContent(mContent.extendedTextMessage.contextInfo.quotedMessage)
+                    : null;
+                const videoSource = mContent.videoMessage ? mContent : quotedContent?.videoMessage ? quotedContent : null;
+                const imageSource = mContent.imageMessage ? mContent : quotedContent?.imageMessage ? quotedContent : null;
+                const quotedAudio = quotedContent?.audioMessage;
+                try {
+                    if (videoSource?.videoMessage) {
+                        const video = await downloadMediaMessage(
+                            { key: m.key, message: videoSource },
+                            "buffer",
+                            {},
+                            { logger: log, reuploadRequest: socket.updateMediaMessage },
+                        );
+                        if (!video) throw new Error("Failed to download video");
+                        if (!(await videoHasAudio(video))) {
+                            setPending(pendingKey(remoteJid, sender), video, true);
+                            await sendText(
+                                socket,
+                                remoteJid,
+                                "🎵 Video ini tidak punya audio. Kirim file MP3 atau voice note sekarang — saya gabungkan dengan video ini. Berlaku 5 menit.",
+                                { quoted: m },
+                            );
+                            return;
+                        }
+                        const [sticker, audio] = await Promise.all([videoToAnimatedSticker(video), toOggOpus(video)]);
+                        const msgId = await sendAudioSticker(socket, remoteJid, sticker, audio);
+                        const ackError = await waitForAck(socket, msgId, 4000);
+                        if (ackError) {
+                            log.warn(`Audio sticker ${msgId} rejected (${ackError})`);
+                            await sendText(socket, remoteJid, "❌ Gagal mengirim audio sticker (ditolak server)", { quoted: m });
+                        } else {
+                            log.info(`Sent audio sticker (video) to ${remoteJid}`);
+                        }
+                    } else if (imageSource?.imageMessage && quotedAudio) {
+                        const [image, audioBuffer] = await Promise.all([
+                            downloadMediaMessage(
+                                { key: m.key, message: imageSource },
+                                "buffer",
+                                {},
+                                { logger: log, reuploadRequest: socket.updateMediaMessage },
+                            ),
+                            downloadMediaMessage(
+                                { key: m.key, message: quotedContent },
+                                "buffer",
+                                {},
+                                { logger: log, reuploadRequest: socket.updateMediaMessage },
+                            ),
+                        ]);
+                        if (!image || !audioBuffer) throw new Error("Failed to download image or audio");
+                        const sticker = stampStickerExif(await imageToSticker(image));
+                        const audio = await toOggOpus(audioBuffer);
+                        const msgId = await sendAudioSticker(socket, remoteJid, sticker, audio, { isAnimated: false });
+                        const ackError = await waitForAck(socket, msgId, 4000);
+                        if (ackError) {
+                            log.warn(`Audio sticker ${msgId} rejected (${ackError})`);
+                            await sendText(socket, remoteJid, "❌ Gagal mengirim audio sticker (ditolak server)", { quoted: m });
+                        } else {
+                            log.info(`Sent audio sticker (image + audio) to ${remoteJid}`);
+                        }
+                    } else if (imageSource?.imageMessage) {
+                        const image = await downloadMediaMessage(
+                            { key: m.key, message: imageSource },
+                            "buffer",
+                            {},
+                            { logger: log, reuploadRequest: socket.updateMediaMessage },
+                        );
+                        if (!image) throw new Error("Failed to download image");
+                        setPending(pendingKey(remoteJid, sender), image, false);
+                        await sendText(
+                            socket,
+                            remoteJid,
+                            "🎵 Kirim file MP3 atau voice note sekarang — saya gabungkan dengan foto ini jadi sticker bersuara. Berlaku 5 menit.",
+                            { quoted: m },
+                        );
+                    } else {
+                        await sendText(socket, remoteJid, "Kirim foto/video dengan caption .as untuk membuat sticker bersuara", { quoted: m });
+                    }
+                } catch (err) {
+                    log.error(`Audio sticker failed: ${err?.message || err}`);
+                    try {
+                        await sendText(socket, remoteJid, "❌ Gagal membuat audio sticker", { quoted: m });
+                    } catch (sendErr) {
+                        log.warn(`Failed to send audio sticker error notice: ${sendErr?.message || sendErr}`);
+                    }
                 }
                 return;
             }
